@@ -1,133 +1,185 @@
 # Phase-Conditioned Diffusion Policy
 
-## 핵심 아이디어
+Phase trajectory conditioning과 phase synchronization loss를 사용해 MuJoCo Ant locomotion의 gait frequency를 제어하는 Diffusion Policy 연구 코드베이스입니다.
 
-Quadruped locomotion은 본질적으로 주기적인 phase 구조를 가지며, gait phase는 보행 제어에 중요한 inductive bias로 작용합니다.
+기본 Diffusion Policy는 observation만으로 action chunk를 생성합니다. 이 프로젝트는 target gait phase를 action horizon 전체에 조건으로 제공하고, frozen phase estimator가 생성 action에서 읽어낸 phase를 target phase와 정렬하도록 학습합니다. 최종 실험은 **Phase Trajectory + Sync Loss**를 main model로 두고, Sync v2와 Phase Continuation을 ablation으로 비교합니다.
 
-RL에서는 이를 핵심적인 inductive bias로 사용하여 로직을 구성하지만, 아직 Diffusion Policy에서는 phase feature를 이용해 Quadruped locomotion을 조작하려는 시도가 없었습니다.
-
-따라서, 본 프로젝트는 target phase trajectory를 Diffusion Policy의 condition으로 사용하여 원하는 보행 리듬을 따르는 controllable locomotion을 생성하는 것을 목표로 합니다.
-
-기본 Diffusion Policy는 최근 observation window만 조건으로 받아 다음 action chunk를 denoising합니다. 이 프로젝트는 여기에 보행 주기 정보를 단계적으로 추가하는 **4가지 모델**을 비교합니다.
-
-1. **Vanilla Diffusion Policy** — observation window만 global condition으로 사용.
-2. **Periodic Phase Conditioning** — action chunk의 첫 phase `φ₀`를 `(cos φ₀, sin φ₀)`로 인코딩해 global condition에 붙임.
-3. **Phase Trajectory Conditioning** — action chunk 전체 phase trajectory `φ₀:H`를 step별 `(cos φₜ, sin φₜ)`로 인코딩하고 U-Net residual block에 **per-step FiLM** 방식으로 주입.
-4. **Phase Trajectory + Sync Loss (ours)** — Phase Trajectory 모델에 **frozen phase estimator**로부터의 phase synchronization loss(`L_total = L_diffusion + 0.12 · L_phase`)를 더해 15 epoch fine-tune.
-
-
+![Main frequency tracking result](artifacts/figures/eval_figure3_target_vs_measured_freq.png)
 
 ## 핵심 결과
 
-학습 데이터의 평균 frequency `f̄ ≈ 2.023 Hz`, n=20 (Table 1) / n=10 (Table 2), 95% CI.
+- **Periodic Phase는 command를 거의 따르지 못했습니다.** Target이 `1.550–2.550 Hz`로 변해도 measured frequency는 약 `1.3 Hz`에 머뭅니다.
+- **Full Phase Trajectory가 가장 큰 구조적 개선을 만들었습니다.** 모든 frequency zone에서 Periodic baseline보다 tracking error가 크게 감소했습니다.
+- **Main Sync는 OOD-high에서 가장 강했습니다.** `2.550 Hz` command에서 error `0.299 Hz`, PLV `0.739`로 최종 ablation 중 가장 좋은 high-frequency robustness를 보였습니다.
+- **복잡한 extension이 항상 더 좋지는 않았습니다.** Sync v2는 OOD-low와 q50, Phase Continuation은 q25와 q75에서 가장 좋았지만 어느 ablation도 모든 zone을 지배하지 못했습니다.
 
-### Table 1 — In-distribution gait quality
+### In-distribution gait quality
 
-| Model | Reward / step ↑ | Mean x-velocity ↑ | Measured freq (Hz) |
+Training mean frequency `2.023 Hz`, 20 seeds, 1,000 rollout steps. 값은 mean ± 95% CI입니다.
+
+| Model | Survival ↑ | Reward / step ↑ | Mean x-velocity ↑ | Measured freq (Hz) |
+|---|---:|---:|---:|---:|
+| Vanilla DP | 862 ± 144 | 1.013 ± 0.282 | 0.477 ± 0.312 | 1.425 ± 0.091 |
+| Periodic Phase | **907 ± 122** | 0.934 ± 0.155 | 0.411 ± 0.184 | 1.355 ± 0.080 |
+| Phase Trajectory | 696 ± 137 | 1.467 ± 0.183 | 1.104 ± 0.154 | 1.904 ± 0.079 |
+| **Phase Trajectory + Sync Loss (main)** | 609 ± 170 | **1.476 ± 0.216** | **1.115 ± 0.188** | 1.919 ± 0.093 |
+
+![In-distribution reward comparison](artifacts/figures/eval_figure1_reward_per_step_comparison.png)
+
+Survival만 보면 Periodic Phase가 가장 높지만 reward, forward velocity, measured frequency는 낮습니다. 따라서 이 프로젝트는 survival보다 **target-to-measured frequency error와 PLV**를 primary controllability metric으로 사용합니다.
+
+### Frequency command tracking
+
+각 모델을 5개 target frequency에서 10 seeds로 평가했습니다. 아래 표는 absolute frequency error이며 낮을수록 좋습니다.
+
+| Target (Hz) | Zone | Periodic Phase | Phase Trajectory | Main Sync |
+|---:|---|---:|---:|---:|
+| 1.550 | OOD-low | 0.245 | 0.052 | **0.050** |
+| 1.925 | in-dist q25 | 0.596 | 0.059 | **0.055** |
+| 2.050 | in-dist q50 | 0.715 | 0.125 | **0.075** |
+| 2.175 | in-dist q75 | 0.877 | **0.109** | 0.290 |
+| 2.550 | OOD-high | 1.174 | 0.387 | **0.299** |
+
+Main Sync는 OOD-low, q25, q50, OOD-high에서 Phase Trajectory보다 낮은 error를 기록했습니다. 반면 q75에서는 Phase Trajectory가 더 좋으므로 sync loss가 모든 in-distribution command에서 일관되게 우월하다고 해석하지 않습니다.
+
+<p align="center">
+  <img src="artifacts/figures/eval_figure2_reward_per_step_vs_freq.png" width="49%" alt="Reward per step over target frequency">
+  <img src="artifacts/figures/eval_figure4_zone_tracking_metrics.png" width="49%" alt="Tracking metrics by frequency zone">
+</p>
+
+전체 수치는 [`table2_frequency_tracking.md`](artifacts/results/table2_frequency_tracking.md)와 [`eval_results.npz`](artifacts/results/eval_results.npz)에 저장됩니다.
+
+## Final Ablation
+
+Main Sync를 기준으로 다음 세 가지 extension을 비교합니다.
+
+1. **Sync v2**: absolute phase sync에 phase velocity loss와 diffusion SNR weighting을 추가합니다.
+2. **Phase Continuation + Sync**: `(cos φ_t, sin φ_t)`에 `(cos Δφ_t, sin Δφ_t)` condition을 추가합니다.
+3. **Phase Continuation + Sync v2**: 두 extension을 결합합니다.
+
+| Target / Zone | Main Sync | Sync v2 | Continuation + Sync | Continuation + Sync v2 | Best |
+|---|---:|---:|---:|---:|---|
+| 1.550 / OOD-low | 0.050 | **0.036** | 0.051 | 0.043 | Sync v2 |
+| 1.925 / q25 | 0.055 | 0.091 | **0.044** | 0.101 | Continuation |
+| 2.050 / q50 | 0.075 | **0.029** | 0.122 | 0.151 | Sync v2 |
+| 2.175 / q75 | 0.290 | 0.099 | **0.080** | 0.133 | Continuation |
+| 2.550 / OOD-high | **0.299** | 0.374 | 0.371 | 0.429 | Main Sync |
+
+Sync v2의 가장 강한 결과는 q50 error `0.029`, PLV `0.922`입니다. Phase Continuation은 q25와 q75에서 가장 낮은 error를 기록합니다. 그러나 OOD-high에서는 Main Sync가 가장 낮은 error를 보이며, combined variant는 error `0.429`, PLV `0.697`로 가장 약합니다.
+
+<p align="center">
+  <img src="artifacts/figures/sync_ablation_target_vs_measured_freq.png" width="49%" alt="Ablation target versus measured frequency">
+  <img src="artifacts/figures/sync_ablation_zone_tracking_metrics.png" width="49%" alt="Ablation tracking metrics by zone">
+</p>
+
+최종 모델은 single best cell이 아니라 **가장 어려운 OOD-high command에 대한 robustness**를 기준으로 **Phase Trajectory + Sync Loss**로 선택했습니다. 상세 결과는 [`table3_sync_phase_continuation_ablation.md`](artifacts/results/table3_sync_phase_continuation_ablation.md)와 [`sync_phase_continuation_ablation_results.npz`](artifacts/results/sync_phase_continuation_ablation_results.npz)에 있습니다.
+
+## Method
+
+### Demonstration data and phase labels
+
+- Dataset: Minari `mujoco/ant/expert-v0`
+- Observation/action/phase trajectory를 episode 단위로 저장
+- Ant observation index `19`의 hip joint position을 Gaussian smoothing한 뒤 Hilbert transform으로 instantaneous phase 추출
+- Phase quality filtering: monotonicity, spectral peak sharpness, frequency stability
+- Phase encoding: `z_t = (cos φ_t, sin φ_t)`
+- Default window: `obs_horizon=2`, `pred_horizon=16`, `action_horizon=8`
+
+각 training sample은 다음 세 window를 공유합니다.
+
+```text
+obs[t - obs_horizon + 1 : t + 1]  -> observation window
+action[t : t + pred_horizon]      -> action chunk
+phase[t : t + pred_horizon]       -> phase trajectory
+```
+
+### Model progression
+
+| Config | Condition | Extra objective | Role |
 |---|---|---|---|
-| Vanilla DP | 0.979 ± 0.214 | 0.466 ± 0.241 | 1.411 ± 0.076 |
-| Periodic Phase | 0.854 ± 0.098 | 0.317 ± 0.119 | 1.249 ± 0.060 |
-| Phase Trajectory | **1.623 ± 0.208** | **1.247 ± 0.182** | 1.913 ± 0.079 |
-| **Phase Trajectory + Sync (ours)** | 1.488 ± 0.175 | 1.106 ± 0.160  | 1.955 ± 0.058 |
+| `vanilla` | observation only | none | uncommanded baseline |
+| `periodic_phase` | first phase as global `(cos φ₀, sin φ₀)` | none | single-phase baseline |
+| `phase_trajectory` | per-step phase trajectory | none | conditioning baseline |
+| `phase_trajectory_sync` | per-step phase trajectory | circular sync loss | **final main model** |
+| `phase_trajectory_sync_v2` | per-step phase trajectory | phase + velocity + SNR sync | ablation |
+| `phase_continuation_sync` | phase + phase advance | circular sync loss | ablation |
+| `phase_continuation_sync_v2` | phase + phase advance | phase + velocity + SNR sync | ablation |
 
-### Table 2 — Frequency command tracking (in-dist median, f_cmd ≈ 2.050 Hz)
+### Frozen Phase Estimator and Sync Loss
 
-| Model | \|freq err\| ↓ | PLV ↑ |
-|---|---|---|
-| Periodic | 0.713 ± 0.122 | 0.280 ± 0.053 |
-| Phase Trajectory | 0.135 ± 0.148 | 0.778 ± 0.174 |
-| **Phase Trajectory + Sync (ours)** | **0.035 ± 0.017** | **0.912 ± 0.017** |
+`PhaseEstimatorMLP`는 normalized observation window와 action chunk를 입력받아 prediction horizon의 phase vectors `(B, H, 2)`를 출력합니다. Demonstration data로 estimator를 먼저 학습한 뒤 고정하고, generated clean action estimate의 implied phase를 읽는 differentiable observer로 사용합니다.
 
-## Contributions
+```text
+z_target,t = (cos φ_t, sin φ_t)
+z_pred,t   = FrozenEstimator(obs, action_hat_0)_t
 
-이 코드베이스는 다음 네 가지 claim을 입증합니다.
+L_sync  = mean_t [1 - dot(z_target,t, z_pred,t)]
+L_total = L_diffusion + 0.12 * L_sync
+```
 
-1. **Quality preservation/improvement** — Phase trajectory conditioning은 vanilla baseline 대비 정성적·정량적으로 더 우수한 실보행 정책을 학습합니다.
-2. **Frequency controllability** — Trajectory conditioning은 in-distribution에서 `|freq err| < 0.06 Hz`, PLV > 0.88의 명령-주파수 추종을 달성하며, periodic(single-step phase) conditioning의 mode collapse를 회피합니다.
-3. **Graceful generalization** — 학습 범위보다 느린 frequency(OOD-low)에서 zero-shot으로 동일한 tracking 성능을 보이며, 빠른 영역(OOD-high)에서는 graceful degradation을 보입니다.
-4. **Phase synchronization via frozen estimator (ours)** — Phase trajectory 모델을 frozen MLP estimator로부터의 sync loss(λ=0.12)로 fine-tune하면 in-distribution gait quality와 frequency tracking이 동시에 추가 향상됩니다 (정량 비교는 Table 1/2의 sync 행 참고).
+![Frozen phase estimator training](artifacts/figures/frozen_phase_estimator_training.png)
 
-## Repository 구성
+Sync v2는 여기에 consecutive phase increment alignment와 SNR weighting을 추가합니다. Final ablation 설정은 `phase_velocity_weight=0.5`, `snr_gamma=5.0`, `lambda_phase=0.12`입니다.
+
+## Evaluation Protocol
+
+| Setting | Value |
+|---|---|
+| In-distribution evaluation | 20 seeds × 1,000 steps at `2.023 Hz` |
+| Frequency sweep | 10 seeds × 1,000 steps per target |
+| In-distribution targets | `1.925`, `2.050`, `2.175 Hz` |
+| OOD targets | `1.550`, `2.550 Hz` |
+| DDPM training timesteps | `100` |
+| DDIM inference steps | `16` |
+| Sampling | deterministic |
+
+Rollout observation에서 phase를 다시 추출해 다음 metric을 계산합니다.
+
+- **Measured frequency**: unwrapped measured phase의 slope를 `2π`로 나눈 값
+- **Absolute frequency error**: `|f_target - f_measured|`; lower is better
+- **PLV**: `|mean(exp(i(φ_measured - φ_command)))|`; higher is better
+- **Reward / step**, **survival**, **mean x-velocity**: locomotion quality guardrail
+
+![Representative phase tracking](artifacts/figures/eval_figure5_phase_tracking_timeseries.png)
+
+## Repository Structure
 
 ```text
 phase_conditioned_diffusion_policy/
-├── README.md
-├── pyproject.toml
-├── requirements.txt
+├── pcdp/                         # shared dataset, model, training, rollout code
 ├── notebooks/
 │   ├── 01_data_preparation.ipynb
 │   ├── 02_vanilla_dp.ipynb
 │   ├── 03_phase_periodic.ipynb
 │   ├── 04_phase_trajectory.ipynb
 │   ├── 05_frozen_phase_estimator.ipynb
-│   └── 06_evaluation.ipynb
-└── pcdp/
-    ├── __init__.py
-    ├── configs.py
-    ├── data_extraction.py
-    ├── data_pipeline.py
-    ├── dataset.py
-    ├── evaluation.py
-    ├── experiment_plots.py
-    ├── experiment_runner.py
-    ├── frozen_phase_estimator.py
-    ├── models.py
-    ├── paths.py
-    ├── phase.py
-    ├── sampling.py
-    └── training.py
+│   ├── 06_evaluation.ipynb
+│   └── 07_sync_phase_continuation_ablation.ipynb
+├── artifacts/
+│   ├── results/                  # markdown summaries and raw NPZ arrays
+│   └── figures/                  # evaluation and ablation plots
+├── requirements.txt
+└── pyproject.toml
 ```
 
-## 전체 실행 흐름
+주요 모듈:
 
-처음 실행하는 경우 사용자가 먼저 Colab Drive mount(필요 시), dependency 설치, repository root로 작업 디렉터리 이동을 완료했다고 가정합니다. 그 다음 아래 notebook 순서대로 진행하면 됩니다.
-
-```text
-01_data_preparation.ipynb
-    ↓
-02_vanilla_dp.ipynb
-    ↓
-03_phase_periodic.ipynb
-    ↓
-04_phase_trajectory.ipynb
-    ↓
-05_frozen_phase_estimator.ipynb   ← phase estimator 학습 + sync 파인튜닝 (LAMBDA_PHASE=0.12)
-    ↓
-06_evaluation.ipynb               ← 4개 모델 통합 평가
-```
-
-| 순서 | Notebook | 역할 | 예상 소요 (Colab T4) | 주요 산출물 |
-|---:|---|---|---|---|
-| 01 | `notebooks/01_data_preparation.ipynb` | Minari Ant dataset에서 phase-coherent demo를 추출하고, train/val split + train-only normalization stats를 저장. | **~10분** (다운로드 포함) | `data/demos_ant.npz`, `data/norm_stats.npz`, `figures/data_*.png` |
-| 02 | `notebooks/02_vanilla_dp.ipynb` | phase condition 없는 Vanilla DP를 60 epoch 학습. | **~25분** | `checkpoints/vanilla_dp_ckpt.pt`, `figures/vanilla_dp_loss.png` |
-| 03 | `notebooks/03_phase_periodic.ipynb` | 첫 phase만 global condition으로 주는 Periodic Phase 모델을 60 epoch 학습. | **~25분** | `checkpoints/phase_periodic_ckpt.pt`, `figures/phase_periodic_loss.png` |
-| 04 | `notebooks/04_phase_trajectory.ipynb` | per-step phase trajectory를 U-Net에 FiLM 주입하는 Phase Trajectory 모델을 60 epoch 학습 + sensitivity 시각화. | **~25분** | `checkpoints/phase_trajectory_ckpt.pt`, `figures/phase_trajectory_loss.png`, `figures/phase_trajectory_sensitivity.png` |
-| 05 | `notebooks/05_frozen_phase_estimator.ipynb` | Phase estimator MLP(40 epoch) 학습 + Phase Trajectory 모델을 `L_total = L_diffusion + 0.12 · L_phase`로 15 epoch fine-tune해 **ours** 체크포인트 생성. | **~15분** | `checkpoints/frozen_phase_estimator_mlp.pt`, `checkpoints/phase_trajectory_sync_lambda0.12.pt`, `figures/frozen_phase_estimator_training.png` |
-| 06 | `notebooks/06_evaluation.ipynb` | 4개 모델(`vanilla` / `periodic` / `trajectory` / `trajectory_sync` = ours)을 동일 rollout protocol로 비교하고 frequency controllability 결과 + paper figures 저장. | **~70분** | `results/table{1,2}_*.md`, `results/eval_results.npz`, `figures/eval_figure{1..5}_*.png` |
-
-전체 파이프라인 한 번 완주: **약 3시간** (Colab T4 GPU 기준).
-
-## 모듈별 역할
-
-| 파일 | 설명 |
+| Module | Responsibility |
 |---|---|
-| `pcdp.paths` | repository root, notebook directory, artifact root와 `data/`, `checkpoints/`, `results/`, `figures/`, `videos/` 디렉터리를 일관되게 해석. `PCDP_ARTIFACT_ROOT` 환경변수가 없으면 repository-local `artifacts/`를 사용. |
-| `pcdp.configs` | `vanilla`, `periodic_phase`, `phase_trajectory`, `phase_trajectory_sync` named experiment config와 `set_global_seed` helper를 정의. 모델 builder, condition function, scheduler, EMA, checkpoint 이름이 여기에서 연결. |
-| `pcdp.data_extraction` | Minari Ant dataset discovery, episode materialization, Hilbert transform phase extraction, phase quality filtering, demo 저장 및 diagnostic plot 생성. |
-| `pcdp.data_pipeline` | `demos_ant.npz`를 train/val episode로 분할하고 observation/action normalization stats 및 frequency 메타데이터를 `norm_stats.npz`로 저장. |
-| `pcdp.dataset` | `AntPhaseDataset`, `encode_phase_cossin` helper, artifact loader, DataLoader builder를 제공. 모든 sample은 `obs`, `action`, `phase`를 반환하므로 vanilla부터 sync 모델까지 같은 Dataset을 공유. |
-| `pcdp.models` | vanilla/periodic 모델용 Conditional 1D U-Net과 phase trajectory FiLM U-Net을 구현. |
-| `pcdp.training` | DDPM epsilon-prediction training loop, EMA validation, checkpoint save/load (dict/tuple `val_log` 모두 지원), training-time condition extraction function. |
-| `pcdp.sampling` | DDIM action chunk sampling, MuJoCo Ant rollout, multi-seed evaluation, sampling-time condition extraction function, NaN-safe `nanmean`/`nanstd` helper. |
-| `pcdp.phase` | target frequency에서 phase trajectory를 생성, frequency sweep grid/zone, sweep summary, 그리고 rollout observation에서 measured phase와 PLV/frequency-tracking metric을 추출. |
-| `pcdp.frozen_phase_estimator` | obs+action → phase 예측 MLP의 정의/학습/저장, frozen estimator로부터의 phase synchronization loss(`L_phase`)와 sync fine-tuning loop(`train_phase_sync_diffusion_policy`). |
-| `pcdp.evaluation` | 4개 모델 체크포인트 자동 로드(`load_evaluation_state`), in-distribution evaluation, frequency sweep, table markdown export, npz serialization helper. |
-| `pcdp.experiment_runner` | notebook 02–05에서 공통으로 쓰는 data/model/scheduler/train-or-load/sample wrapper. |
-| `pcdp.experiment_plots` | loss curve, sampled chunk, frequency sweep, paper-quality evaluation figure(`plot_paper_figures`)를 생성. 모델별 색상/굵기/마커 매핑으로 ours(`tab:red`)를 강조. |
+| `pcdp.data_extraction` | Minari loading, Hilbert phase extraction, quality filtering |
+| `pcdp.data_pipeline` | episode split, train-only normalization, dataset artifacts |
+| `pcdp.dataset` | windowed `AntPhaseDataset`, phase/continuation encoding |
+| `pcdp.models` | Conditional 1D U-Net and per-step FiLM conditioning |
+| `pcdp.training` | diffusion training, EMA validation, checkpoint I/O |
+| `pcdp.frozen_phase_estimator` | estimator pretraining and sync fine-tuning |
+| `pcdp.sampling` | DDIM action sampling and MuJoCo rollout |
+| `pcdp.phase` | command trajectory, measured phase, frequency and PLV metrics |
+| `pcdp.evaluation` | model loading, sweeps, tables, NPZ serialization |
+| `pcdp.experiment_plots` | evaluation and ablation figures |
 
-## 설치
+## Installation
 
-Repository를 clone한 뒤 **editable 모드로 한 번만 설치**하면 `pcdp` 패키지가 import 가능합니다.
+Python 3.10 이상을 사용합니다.
 
 ```bash
 git clone <repo-url>
@@ -135,202 +187,78 @@ cd phase_conditioned_diffusion_policy
 pip install -e .
 ```
 
-`pyproject.toml`에 모든 dependency가 선언되어 있어서 `requirements.txt`를 따로 호출할 필요는 없지만, Colab 등에서 `pip install -r requirements.txt`로도 동일하게 동작합니다.
-
-주요 dependency:
-
-- `torch`, `numpy`, `pandas`, `tabulate`, `matplotlib`
-- `diffusers>=0.30,<0.32` 및 `huggingface_hub`
-- `gymnasium[mujoco]`, `mujoco`, `minari`
-- `scipy`, `imageio`, `imageio-ffmpeg`
-
-설치가 끝나면 노트북·스크립트에서 일반 Python 패키지처럼 import:
-
-```python
-from pcdp.paths import DATA_DIR, CHECKPOINTS_DIR, FIGURES_DIR, ensure_artifact_dirs
-ensure_artifact_dirs()
-```
-
-### Colab runtime assumptions
-
-각 노트북의 첫 코드 셀(`## 1. Setup`)은 Colab에서 Google Drive를 mount한 뒤 기본 repository 위치인 `/content/drive/MyDrive/phase_conditioned_diffusion_policy`로 작업 디렉터리를 이동합니다. 다른 Drive 경로에 두었다면 셀의 `PROJECT_DIR` 값을 수정하세요. 로컬/Jupyter 환경에서는 Colab 전용 mount를 건너뛰고 현재 작업 디렉터리를 유지합니다.
-
-재현 실행 전에 사용자가 아래 작업을 완료했다고 가정합니다.
-
-1. Google Drive 안에 repository를 준비.
-2. MuJoCo/OSMesa 렌더링이 필요하면 system package 설치: `libosmesa6-dev`, `libgl1-mesa-glx`, `libglfw3`, `patchelf`.
-3. repository root 기준으로 dependency 설치: `pip install -e .`.
-4. MuJoCo headless rendering이 필요하면 notebook 실행 전에 `MUJOCO_GL=osmesa`, `PYOPENGL_PLATFORM=osmesa` 설정.
-5. 필요하면 notebook 실행 전에 `PCDP_ARTIFACT_ROOT`를 원하는 artifact 경로로 설정. 미설정 시 `<repo>/artifacts` 사용.
-
-## Artifact 경로 규칙
-
-`pcdp.paths`는 artifact root를 다음 우선순위로 정합니다.
-
-1. `PCDP_ARTIFACT_ROOT` 환경변수가 설정되어 있으면 해당 경로
-2. 그 외에는 repository-local `<repo>/artifacts`
-
-artifact root 아래에는 다음 디렉터리가 사용됩니다.
-
-```text
-<repo>/artifacts/  (or $PCDP_ARTIFACT_ROOT/)
-├── data/
-│   ├── demos_ant.npz
-│   └── norm_stats.npz
-├── checkpoints/
-│   ├── vanilla_dp_ckpt.pt
-│   ├── phase_periodic_ckpt.pt
-│   ├── phase_trajectory_ckpt.pt
-│   ├── frozen_phase_estimator_mlp.pt
-│   └── phase_trajectory_sync_lambda0.12.pt
-├── results/
-│   ├── table1_indist_quality.md
-│   ├── table2_frequency_tracking.md
-│   └── eval_results.npz
-├── figures/
-│   ├── data_quality_distribution.png
-│   ├── data_demo_examples.png
-│   ├── data_phase_advance.png
-│   ├── vanilla_dp_loss.png
-│   ├── phase_periodic_loss.png
-│   ├── phase_trajectory_loss.png
-│   ├── phase_trajectory_sensitivity.png
-│   ├── frozen_phase_estimator_training.png
-│   └── eval_figure{1..5}_*.png
-└── videos/
-```
-
-artifact 위치를 명시하려면:
+또는 requirements 파일로 설치할 수 있습니다.
 
 ```bash
-export PCDP_ARTIFACT_ROOT=/absolute/path/to/pcdp_artifacts
+pip install -r requirements.txt
 ```
 
-## 데이터 포맷
+주요 dependency는 PyTorch, Diffusers, Gymnasium/MuJoCo, Minari, SciPy, pandas, Matplotlib입니다.
 
-### `demos_ant.npz`
+## Running the Experiments
 
-`01_data_preparation.ipynb`의 Phase 1이 생성하는 raw demonstration artifact:
-
-- `observations`: episode별 observation array
-- `actions`: episode별 action array
-- `phases`: post-hoc extracted phase `φ ∈ [0, 2π)`
-- `episode_lengths`: episode length metadata
-- quality/frequency 관련 metadata
-
-### `norm_stats.npz`
-
-`01_data_preparation.ipynb`의 Phase 2가 생성하는 downstream 학습용 metadata:
-
-- `obs_mean`, `obs_std`: observation z-score normalization
-- `act_min`, `act_max`, `act_range`: action min-max normalization to `[-1, 1]`
-- `obs_horizon`, `pred_horizon`, `action_horizon`
-- `obs_dim`, `act_dim`
-- `train_eps`, `val_eps`, `seed`
-- `freq_window_mean`, `freq_window_std`, `freq_window_min`, `freq_window_max`
-
-Dataset indexing은 episode 내 시점 `t`에 대해 다음 window를 만듭니다:
+Notebook을 다음 순서로 실행합니다.
 
 ```text
-obs[t - obs_horizon + 1 : t + 1]   -> observation window
-action[t : t + pred_horizon]       -> action chunk
-phase[t : t + pred_horizon]        -> phase chunk
+01_data_preparation.ipynb
+    -> 02_vanilla_dp.ipynb
+    -> 03_phase_periodic.ipynb
+    -> 04_phase_trajectory.ipynb
+    -> 05_frozen_phase_estimator.ipynb
+    -> 06_evaluation.ipynb
+    -> 07_sync_phase_continuation_ablation.ipynb
 ```
 
-## 모델 variants
+- `05`: Frozen estimator, Main Sync, Sync v2 학습
+- `06`: Vanilla/Periodic/Trajectory/Main Sync의 Table 1·2 및 Figure 1–5 생성
+- `07`: Main Sync와 세 ablation의 Table 3 및 ablation figure 생성
 
-| Config name | Notebook | Model builder | Train condition | Sample condition | Checkpoint |
-|---|---|---|---|---|---|
-| `vanilla` | `02_vanilla_dp.ipynb` | `build_vanilla_dp_model` | `vanilla_cond_fn` | `vanilla_sample_cond_fn` | `vanilla_dp_ckpt.pt` |
-| `periodic_phase` | `03_phase_periodic.ipynb` | `build_periodic_phase_dp_model` | `periodic_phase_cond_fn` | `periodic_phase_sample_cond_fn` | `phase_periodic_ckpt.pt` |
-| `phase_trajectory` | `04_phase_trajectory.ipynb` | `build_phase_trajectory_dp_model` | `trajectory_phase_cond_fn` | `trajectory_phase_sample_cond_fn` | `phase_trajectory_ckpt.pt` |
-| `phase_trajectory_sync` *(ours)* | `05_frozen_phase_estimator.ipynb` | `build_phase_trajectory_dp_model` (동일 architecture, sync loss로 fine-tune) | `trajectory_phase_cond_fn` | `trajectory_phase_sample_cond_fn` | `phase_trajectory_sync_lambda0.12.pt` |
+Artifact root는 기본적으로 `<repo>/artifacts`입니다. 다른 위치를 사용하려면 실행 전에 `PCDP_ARTIFACT_ROOT`를 설정합니다.
 
-기본 scheduler/training 설정 (`pcdp.configs`):
-
-- DDPM training timesteps: `100`
-- DDIM inference steps: `16`
-- beta schedule: `squaredcos_cap_v2`
-- prediction type: `epsilon`
-- default batch size: `256`
-- default training epochs: **60** (모든 variants 공통, `_BASE_TRAINING.num_epochs`)
-- sync fine-tuning (`train_phase_sync_diffusion_policy`): 10 epochs, lr=5e-5, lambda=0.12, phase warmup 1 epoch
-- `cfg.evaluation` rollout default: `max_steps=300`, `n_seeds=5` (quick sanity check)
-- **paper-quality evaluation** (`06_evaluation.ipynb`)은 위 default를 override: `max_steps=1000`, `n_seeds=20` (Table 1) / `n_seeds=10` (Table 2)
-- **Phase joint** (`ANT_PHASE_JOINT_IDX = 19`): Ant-v5 MuJoCo 모델의 hip joint position 인덱스. 환경 상수이므로 `pcdp.data_extraction`에서 한 곳에서만 정의.
-
-## 평가 프로토콜
-
-`06_evaluation.ipynb`는 다음 두 가지 관점으로 모델을 비교합니다.
-
-1. **In-distribution performance (Table 1)** — 학습 데이터의 평균 frequency `f̄`에서 **4개 모델**(vanilla / periodic / trajectory / trajectory_sync)의 survival, reward/step, x-velocity, measured frequency 비교 (`n_seeds=20`, `max_steps=1000`).
-2. **Frequency controllability sweep (Table 2)** — **3개 phase-conditioned 모델**(periodic / trajectory / trajectory_sync, vanilla 제외)에 5개 target frequency를 명령하고 measured frequency, |freq error|, PLV, reward/step 비교 (`n_seeds=10`).
-
-### Frequency sweep grid
-
-학습 frequency window `[f_min, f_max]`에서 5점을 사용합니다.
-
-- **in-dist**: q25, q50 (≈ `f̄`), q75 — 학습 분포 내부 3점
-- **OOD**: `q25 − 1.5·IQR`, `q75 + 1.5·IQR` — Tukey-style outer fence 2점
-
-`pcdp.phase.controllability_sweep_frequency_groups`가 이 grid를 생성합니다.
-
-### 측정 metric
-
-각 rollout에 대해 Hilbert transform으로 measured phase `φ̂(t)`를 추출하고, 다음을 계산합니다.
-
-- **Measured frequency** `f̂`: unwrapped phase의 linear-regression slope ÷ 2π
-- **Frequency error** `|f̂ − f_cmd|`: 평균 frequency 추종 오차
-- **PLV (Phase Locking Value)**: 위상 정합도
-
-  ```
-  PLV = |⟨ exp(i · Δφ_t) ⟩_t|,    Δφ_t = wrap(φ̂(t) − φ_cmd(t)) ∈ [-π, π]
-  ```
-
-  각 시점의 phase error를 단위 원의 점으로 보고 평균. 범위 [0, 1]:
-  - **PLV = 1**: phase error가 시간에 따라 일정 (완벽한 위상 동기)
-  - **PLV = 0**: phase error가 균일 분포 (위상 무관)
-
-  **frequency가 같아도 PLV가 낮을 수 있음** — 평균 속도만 맞고 phase가 drift하면 PLV 낮음.
-
-### 산출 figure
-
-`pcdp.experiment_plots.plot_paper_figures`가 5개 paper-quality figure를 생성합니다. ours(`trajectory_sync`)는 진한 빨강(`tab:red`)에 굵은 선/큰 마커/검은 테두리로 강조됩니다.
-
-| 파일 | 메시지 |
-|---|---|
-| `eval_figure1_reward_per_step_comparison.png` | Table 1의 reward/step bar chart (4개 모델 비교) |
-| `eval_figure2_reward_per_step_vs_freq.png` | 5개 target frequency에서 reward/step 곡선 (3개 phase 모델) |
-| `eval_figure3_target_vs_measured_freq.png` | command vs measured frequency 산점도 + 대각선(perfect tracking) |
-| `eval_figure4_zone_tracking_metrics.png` | OOD/in-dist zone 별 \|freq error\| + PLV 막대 |
-| `eval_figure5_phase_tracking_timeseries.png` | 대표 rollout의 command/measured phase 시계열 (모델별 panel) |
-
-결과 원본 array는 `results/eval_results.npz`에 저장됩니다.
-
-## 빠른 사용 예시
-
-아래 코드는 artifact가 이미 준비되어 있다는 가정하에 named config로 모델과 DataLoader를 준비하는 최소 예시입니다.
-
-```python
-import torch
-
-from pcdp.configs import get_experiment_config, set_global_seed
-from pcdp.dataset import load_project_data, build_loaders
-
-set_global_seed(42)
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-cfg = get_experiment_config("phase_trajectory_sync")  # ours
-
-data = load_project_data()
-train_ds, val_ds, train_loader, val_loader = build_loaders(
-    data,
-    batch_size=cfg.data.batch_size,
-    num_workers=cfg.data.num_workers,
-)
-
-model = cfg.build_model(data, device=DEVICE)
-ema = cfg.build_ema(model)
-noise_scheduler = cfg.build_noise_scheduler()
+```bash
+export PCDP_ARTIFACT_ROOT=/absolute/path/to/artifacts
 ```
 
-학습/로드/샘플링/rollout은 notebook에서 `experiment_runner.py` (학습) 또는 `evaluation.py` (평가) wrapper를 통해 실행하는 것을 권장합니다.
+Windows PowerShell:
+
+```powershell
+$env:PCDP_ARTIFACT_ROOT = "D:\path\to\artifacts"
+```
+
+## Current Result Artifacts
+
+```text
+artifacts/results/
+├── eval_results.npz
+├── sync_phase_continuation_ablation_results.npz
+├── table1_indist_quality.md
+├── table2_frequency_tracking.md
+└── table3_sync_phase_continuation_ablation.md
+
+artifacts/figures/
+├── eval_figure1_reward_per_step_comparison.png
+├── eval_figure2_reward_per_step_vs_freq.png
+├── eval_figure3_target_vs_measured_freq.png
+├── eval_figure4_zone_tracking_metrics.png
+├── eval_figure5_phase_tracking_timeseries.png
+├── frozen_phase_estimator_training.png
+├── sync_ablation_reward_per_step_vs_freq.png
+├── sync_ablation_target_vs_measured_freq.png
+└── sync_ablation_zone_tracking_metrics.png
+```
+
+## Quick Validation
+
+공유 모듈을 수정한 뒤 syntax를 확인합니다.
+
+```bash
+python -m py_compile \
+  pcdp/dataset.py pcdp/models.py pcdp/training.py \
+  pcdp/sampling.py pcdp/evaluation.py pcdp/frozen_phase_estimator.py
+```
+
+결과를 다시 생성할 때는 Table 1·2와 `eval_results.npz`, Table 3와 ablation NPZ/figure를 각각 같은 notebook run에서 함께 갱신해야 합니다.
+
+## Final Conclusion
+
+Phase trajectory conditioning은 single-phase conditioning의 frequency collapse를 해결하는 핵심 요소입니다. Frozen-estimator sync loss는 대부분의 command zone에서 tracking을 추가로 개선하고, 특히 OOD-high에서 가장 강한 최종 결과를 제공합니다. Velocity/SNR sync와 Phase Continuation은 특정 frequency에서는 더 좋지만 일관된 generalization을 제공하지 않으므로, 이 repository의 최종 모델은 **Phase Trajectory + Sync Loss**입니다.
